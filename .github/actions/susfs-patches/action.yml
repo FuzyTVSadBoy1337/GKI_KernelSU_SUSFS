@@ -243,6 +243,7 @@ runs:
         #   'void (struct seq_file *, struct fsnotify_mark *)' to parameter of
         #   type 'void (*)(struct seq_file *, struct fsnotify_mark *, struct file *)'
         python3 "${{ github.workspace }}/.github/scripts/susfs_fdinfo_fanotify_arity.py" "$PWD"
+        python3 "${{ github.workspace }}/.github/scripts/susfs_hide_adb_mount.py" fs/proc_namespace.c
 
         # SUSFS's OPEN_REDIRECT code unconditionally calls VMA_PAD_START(), which
         # only exists on GKI branches that carry Google's page-size-migration
