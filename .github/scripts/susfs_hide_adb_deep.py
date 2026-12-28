@@ -230,7 +230,7 @@ def patch_susfs_and_printk(root: pathlib.Path) -> None:
                 + "\t}\n"
                 "#endif\n"
             )
-            src = src[: init_m.end()] + preseed + src[init_m.end() :]
+            src = src[: init_m.start()] + "void susfs_init(void) {\n" + preseed + src[init_m.end() :]
             changed.append("6.1.157 stock uname pre-seed")
 
         if changed:
