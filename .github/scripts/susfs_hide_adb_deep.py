@@ -37,10 +37,12 @@ def ensure_include(src: str, header: str, guard: str = "CONFIG_KSU_SUSFS") -> st
     inc_line = f"#include <{header}>"
     if inc_line in src:
         return src
-    block = f"#ifdef {guard}\n{inc_line}\n#endif\n"
-    m = re.search(r"^(#include\s+<linux/[^\n]+>\n)", src, re.MULTILINE)
-    if m:
-        return src[: m.end()] + block + src[m.end() :]
+    extra = "#include <linux/cred.h>\n#include <linux/sched.h>\n" if header == "linux/susfs_def.h" else ""
+    block = f"#ifdef {guard}\n{extra}{inc_line}\n#endif\n"
+    matches = list(re.finditer(r"^#include\s+[<\"][^\n]+[>\"]\n", src[:6000], re.MULTILINE))
+    if matches:
+        last_m = matches[-1]
+        return src[: last_m.end()] + block + src[last_m.end() :]
     return block + src
 
 
