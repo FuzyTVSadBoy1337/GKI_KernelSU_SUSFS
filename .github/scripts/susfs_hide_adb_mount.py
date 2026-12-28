@@ -32,17 +32,29 @@ def main() -> int:
         return 0
 
     src = path.read_text(encoding="utf-8")
-    if '!strcmp(r->mnt_devname, "adb")' in src:
+    changed = False
+
+    if '!strcmp(r->mnt_devname, "adb")' not in src:
+        count = src.count(TARGET)
+        if count == 0:
+            print(f"[-] {path}: anchor not found (SUSFS_SUS_MOUNT absent?)", file=sys.stderr)
+            return 0
+        src = src.replace(TARGET, INJECT)
+        changed = True
+        print(f"[+] Patched {path}: hid functionfs 'adb' + KSU/susfs4ksu mounts in {count} procfs view(s)")
+
+    open_target = "\tif (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled)) {\n"
+    open_inject = "\tif (static_branch_likely(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled) || susfs_is_current_app_uid()) {\n"
+    if open_target in src:
+        open_count = src.count(open_target)
+        src = src.replace(open_target, open_inject)
+        changed = True
+        print(f"[+] Patched {path}: forced app UIDs through susfs_show_* in {open_count} open handler(s)")
+
+    if changed:
+        path.write_text(src, encoding="utf-8")
+    else:
         print(f"[*] {path} already patched for adb functionfs mount hide")
-        return 0
-
-    count = src.count(TARGET)
-    if count == 0:
-        print(f"[-] {path}: anchor not found (SUSFS_SUS_MOUNT absent?)", file=sys.stderr)
-        return 0
-
-    path.write_text(src.replace(TARGET, INJECT), encoding="utf-8")
-    print(f"[+] Patched {path}: hid functionfs 'adb' + KSU/susfs4ksu mounts in {count} procfs view(s)")
     return 0
 
 

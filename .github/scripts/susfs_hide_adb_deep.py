@@ -78,6 +78,17 @@ def extract_uname_spoof_from_sys_c(root: pathlib.Path):
 
 
 def patch_proc_version_and_sysctl(root: pathlib.Path) -> None:
+    # 0. kernel/sys.c: always call susfs_spoof_uname(&tmp) (uses statically pre-seeded stock 6.1.157 uname
+    #    from boot tick 0 without changing susfs_is_uname_spoof_buffer_set static_key type)
+    sys_c = root / "kernel" / "sys.c"
+    if sys_c.is_file():
+        src = sys_c.read_text(encoding="utf-8")
+        old_guard = "\tif (static_branch_likely(&susfs_is_uname_spoof_buffer_set))\n\t\tsusfs_spoof_uname(&tmp);\n"
+        if old_guard in src:
+            src = src.replace(old_guard, "\tsusfs_spoof_uname(&tmp);\n", 1)
+            sys_c.write_text(src, encoding="utf-8")
+            print(f"[+] Patched {sys_c}: enabled unconditional susfs_spoof_uname() from boot tick 0")
+
     extern_body, call_body = extract_uname_spoof_from_sys_c(root)
     if not extern_body or not call_body:
         print("[-] Could not extract SUSFS uname spoof hooks from kernel/sys.c; skipping version/sysctl sync", file=sys.stderr)
@@ -139,24 +150,25 @@ def patch_proc_version_and_sysctl(root: pathlib.Path) -> None:
         src = uts_c.read_text(encoding="utf-8")
         if "CONFIG_KSU_SUSFS_SPOOF_UNAME" not in src:
             fn_anchor = "static int proc_do_uts_string("
-            copy_anchor = "\t\tmemcpy(tmp_data, get_uts(table), sizeof(tmp_data));\n"
-            if fn_anchor in src and copy_anchor in src:
+            m_copy = re.search(r"^([ \t]+)memcpy\(tmp_data, get_uts\(table\), sizeof\(tmp_data\)\);\n", src, re.MULTILINE)
+            if fn_anchor in src and m_copy:
+                ind = m_copy.group(1)
+                copy_anchor = m_copy.group(0)
                 extern_wrap = "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n" + extern_body + "#endif\n\n"
-                fn_idx = src.index(fn_anchor)
                 inject_copy = (
                     copy_anchor
                     + "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
-                    "\t\t{\n"
-                    "\t\t\tstruct new_utsname tmp;\n\n"
-                    "\t\t\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
-                    + "\n".join("\t\t" + ln if ln.strip() else ln for ln in call_body.splitlines())
+                    + f"{ind}{{\n"
+                    + f"{ind}\tstruct new_utsname tmp;\n\n"
+                    + f"{ind}\tmemcpy(&tmp, utsname(), sizeof(tmp));\n"
+                    + "\n".join(ind + ln if ln.strip() else ln for ln in call_body.splitlines())
                     + "\n"
-                    "\t\t\tif ((void *)table->data == (void *)init_uts_ns.name.release)\n"
-                    "\t\t\t\tstrscpy(tmp_data, tmp.release, sizeof(tmp_data));\n"
-                    "\t\t\telse if ((void *)table->data == (void *)init_uts_ns.name.version)\n"
-                    "\t\t\t\tstrscpy(tmp_data, tmp.version, sizeof(tmp_data));\n"
-                    "\t\t}\n"
-                    "#endif\n"
+                    + f"{ind}\tif ((void *)table->data == (void *)init_uts_ns.name.release)\n"
+                    + f"{ind}\t\tstrscpy(tmp_data, tmp.release, sizeof(tmp_data));\n"
+                    + f"{ind}\telse if ((void *)table->data == (void *)init_uts_ns.name.version)\n"
+                    + f"{ind}\t\tstrscpy(tmp_data, tmp.version, sizeof(tmp_data));\n"
+                    + f"{ind}}}\n"
+                    + "#endif\n"
                 )
                 src = src.replace(copy_anchor, inject_copy, 1)
                 fn_idx = src.index(fn_anchor)
@@ -197,10 +209,9 @@ def patch_susfs_and_printk(root: pathlib.Path) -> None:
             changed.append("kthread->kworker/sd_mon")
 
         # Pre-seed stock Xiaomi 14 HyperOS 4 (6.1.157) uname statically at compile time
-        # (avoids calling static_branch_enable() / cpus_read_lock() inside early-boot susfs_init())
+        # (keeps DEFINE_STATIC_KEY_FALSE untouched to match extern struct static_key_false in kernel/sys.c)
         old_uname_decl = "static struct st_susfs_uname my_uname = {0};"
-        old_uname_key = "DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set);"
-        if old_uname_decl in src and old_uname_key in src:
+        if old_uname_decl in src:
             new_uname_decl = (
                 "static struct st_susfs_uname my_uname = {\n"
                 f'\t.release = "{STOCK_61157_RELEASE}",\n'
@@ -208,7 +219,6 @@ def patch_susfs_and_printk(root: pathlib.Path) -> None:
                 "};"
             )
             src = src.replace(old_uname_decl, new_uname_decl, 1)
-            src = src.replace(old_uname_key, "DEFINE_STATIC_KEY_TRUE(susfs_is_uname_spoof_buffer_set);", 1)
             changed.append("6.1.157 stock uname static pre-seed")
 
         if changed:
@@ -451,11 +461,14 @@ def patch_tcp_file(path: pathlib.Path, funcs: list) -> None:
         if first_fn_idx is None or fn_idx < first_fn_idx:
             first_fn_idx = fn_idx
         chunk = src[fn_idx : fn_idx + 1800]
-        m_s = re.search(r"^[ \t]*srcp[ \t]*=[ \t]*ntohs\([^\n]+\);\n", chunk, re.MULTILINE)
-        m_d = re.search(r"^[ \t]*destp[ \t]*=[ \t]*ntohs\([^\n]+\);\n", chunk, re.MULTILINE)
+        m_s = re.search(r"^[ \t]*(?:__u16|int|unsigned short)?[ \t]*srcp[ \t]*=[ \t]*ntohs\([^\n]+\);\n", chunk, re.MULTILINE)
+        m_d = re.search(r"^[ \t]*(?:__u16|int|unsigned short)?[ \t]*destp[ \t]*=[ \t]*ntohs\([^\n]+\);\n", chunk, re.MULTILINE)
         if not m_s or not m_d:
             continue
-        pos = fn_idx + max(m_s.end(), m_d.end())
+        m_seq = re.search(r"^[ \t]*seq_printf\(", chunk[max(m_s.end(), m_d.end()):], re.MULTILINE)
+        if not m_seq:
+            continue
+        pos = fn_idx + max(m_s.end(), m_d.end()) + m_seq.start()
         inject = (
             "#ifdef CONFIG_KSU_SUSFS\n"
             "\tif (susfs_hide_debug_tcp_port(srcp, destp))\n"
@@ -481,43 +494,41 @@ def patch_usb_configfs(root: pathlib.Path) -> None:
     if "susfs_strip_adb_cfg" in src:
         return
 
-    pat = re.compile(
-        r"(static ssize_t gadget_config_name_configuration_show\([^\)]*\)\s*\{)(.*?)(^\})",
-        re.MULTILINE | re.DOTALL,
-    )
-    m = pat.search(src)
-    if not m:
-        print(f"[-] {path}: gadget_config_name_configuration_show not found", file=sys.stderr)
+    macro_anchor = "GS_STRINGS_RW(gadget_config_name, configuration);"
+    if macro_anchor not in src:
+        print(f"[-] {path}: {macro_anchor} not found", file=sys.stderr)
         return
 
-    body = m.group(2)
-    rm = re.search(r"(\treturn\s+ret;\n)", body)
-    if not rm:
-        return
-
-    strip_code = (
+    repl = (
+        "static ssize_t gadget_config_name_configuration_show(struct config_item *item, char *page)\n"
+        "{\n"
+        "\tstruct gadget_config_name *gs = to_gadget_config_name(item);\n"
+        '\tssize_t ret = sprintf(page, "%s\\n", gs->configuration ?: "");\n'
         "#ifdef CONFIG_KSU_SUSFS\n"
         "\t/* susfs_strip_adb_cfg */\n"
-        "\tif (ret > 0 && susfs_is_current_app_uid() && strstr(page, \"adb\")) {\n"
+        '\tif (ret > 0 && susfs_is_current_app_uid() && strstr(page, "adb")) {\n'
         "\t\tchar *p;\n"
-        "\t\twhile ((p = strstr(page, \",ffs.adb\")) != NULL)\n"
+        '\t\twhile ((p = strstr(page, ",ffs.adb")) != NULL)\n'
         "\t\t\tmemmove(p, p + 8, strlen(p + 8) + 1);\n"
-        "\t\twhile ((p = strstr(page, \"ffs.adb,\")) != NULL)\n"
+        '\t\twhile ((p = strstr(page, "ffs.adb,")) != NULL)\n'
         "\t\t\tmemmove(p, p + 8, strlen(p + 8) + 1);\n"
-        "\t\twhile ((p = strstr(page, \",adb\")) != NULL)\n"
+        '\t\twhile ((p = strstr(page, ",adb")) != NULL)\n'
         "\t\t\tmemmove(p, p + 4, strlen(p + 4) + 1);\n"
-        "\t\twhile ((p = strstr(page, \"adb,\")) != NULL)\n"
+        '\t\twhile ((p = strstr(page, "adb,")) != NULL)\n'
         "\t\t\tmemmove(p, p + 4, strlen(p + 4) + 1);\n"
-        "\t\tif (!strcmp(page, \"adb\\n\") || !strcmp(page, \"adb\") ||\n"
-        "\t\t    !strcmp(page, \"ffs.adb\\n\") || !strcmp(page, \"ffs.adb\"))\n"
-        "\t\t\tret = scnprintf(page, PAGE_SIZE, \"none\\n\");\n"
+        '\t\tif (!strcmp(page, "adb\\n") || !strcmp(page, "adb") ||\n'
+        '\t\t    !strcmp(page, "ffs.adb\\n") || !strcmp(page, "ffs.adb"))\n'
+        '\t\t\tret = scnprintf(page, PAGE_SIZE, "none\\n");\n'
         "\t\telse\n"
         "\t\t\tret = strlen(page);\n"
         "\t}\n"
         "#endif\n"
+        "\treturn ret;\n"
+        "}\n"
+        "GS_STRINGS_W(gadget_config_name, configuration)\n"
+        "CONFIGFS_ATTR(gadget_config_name_, configuration);"
     )
-    new_body = body[: rm.start()] + strip_code + body[rm.start() :]
-    src = src[: m.start(2)] + new_body + src[m.end(2) :]
+    src = src.replace(macro_anchor, repl, 1)
     src = ensure_include(src, "linux/susfs_def.h")
     path.write_text(src, encoding="utf-8")
     print(f"[+] Patched {path}: stripped adb/ffs.adb from USB gadget configuration for user apps")
