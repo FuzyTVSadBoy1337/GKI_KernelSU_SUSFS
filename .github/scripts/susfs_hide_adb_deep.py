@@ -196,42 +196,20 @@ def patch_susfs_and_printk(root: pathlib.Path) -> None:
             src = src.replace('"susfs_sdcard_monitor"', '"kworker/sd_mon"')
             changed.append("kthread->kworker/sd_mon")
 
-        # Pre-seed stock Xiaomi 14 HyperOS 4 (6.1.157) uname at susfs_init() if running on 6.1.157
-        init_m = re.search(r"(void susfs_init\(void\)\s*\{\\?\n)", src)
-        if init_m and "STOCK_61157_PRESEED" not in src and "my_uname" in src:
-            has_static_key = "susfs_is_uname_spoof_buffer_set" in src
-            has_seqlock = "susfs_uname_seqlock" in src
-            has_spinlock = "susfs_spin_lock_uname" in src
-            lock_in = (
-                "\t\twrite_seqlock(&susfs_uname_seqlock);\n"
-                if has_seqlock
-                else ("\t\tspin_lock(&susfs_spin_lock_uname);\n" if has_spinlock else "")
+        # Pre-seed stock Xiaomi 14 HyperOS 4 (6.1.157) uname statically at compile time
+        # (avoids calling static_branch_enable() / cpus_read_lock() inside early-boot susfs_init())
+        old_uname_decl = "static struct st_susfs_uname my_uname = {0};"
+        old_uname_key = "DEFINE_STATIC_KEY_FALSE(susfs_is_uname_spoof_buffer_set);"
+        if old_uname_decl in src and old_uname_key in src:
+            new_uname_decl = (
+                "static struct st_susfs_uname my_uname = {\n"
+                f'\t.release = "{STOCK_61157_RELEASE}",\n'
+                f'\t.version = "{STOCK_61157_VERSION}",\n'
+                "};"
             )
-            lock_out = (
-                "\t\twrite_sequnlock(&susfs_uname_seqlock);\n"
-                if has_seqlock
-                else ("\t\tspin_unlock(&susfs_spin_lock_uname);\n" if has_spinlock else "")
-            )
-            enable_key = (
-                "\t\tif (!static_key_enabled(&susfs_is_uname_spoof_buffer_set))\n"
-                "\t\t\tstatic_branch_enable(&susfs_is_uname_spoof_buffer_set);\n"
-                if has_static_key
-                else ""
-            )
-            preseed = (
-                "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n"
-                "\t/* STOCK_61157_PRESEED */\n"
-                '\tif (!strncmp(utsname()->release, "6.1.157-", 8) && my_uname.release[0] == \'\\0\') {\n'
-                + lock_in
-                + f'\t\tstrscpy(my_uname.release, "{STOCK_61157_RELEASE}", __NEW_UTS_LEN);\n'
-                + f'\t\tstrscpy(my_uname.version, "{STOCK_61157_VERSION}", __NEW_UTS_LEN);\n'
-                + lock_out
-                + enable_key
-                + "\t}\n"
-                "#endif\n"
-            )
-            src = src[: init_m.start()] + "void susfs_init(void) {\n" + preseed + src[init_m.end() :]
-            changed.append("6.1.157 stock uname pre-seed")
+            src = src.replace(old_uname_decl, new_uname_decl, 1)
+            src = src.replace(old_uname_key, "DEFINE_STATIC_KEY_TRUE(susfs_is_uname_spoof_buffer_set);", 1)
+            changed.append("6.1.157 stock uname static pre-seed")
 
         if changed:
             susfs_c.write_text(src, encoding="utf-8")
